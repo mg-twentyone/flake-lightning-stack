@@ -14,6 +14,7 @@
         # --- Define paths --- #
         BASE_DIR="$HOME/.lightning-node";
         NETWORK="signet";
+        LNBITS_VERSION="v1.7.1";
 
         paths = {
           flakeDir=toString self;
@@ -41,6 +42,12 @@
           vendorHash = "sha256-fW+EoNPC0mH8C06Q6GXNwFdzE7oQT+qd+B7hGGml+hc=";
 
           subPackages = [ "." ];
+
+          # Upstream treats any HTTP error body (e.g. 429 rate limit) as a raw block, crashing lightningd.
+          postPatch = ''
+            substituteInPlace getblock.go \
+              --replace-fail 'block, _ = io.ReadAll(w.Body)' 'if w.StatusCode != 200 { continue }; block, _ = io.ReadAll(w.Body)'
+          '';
 
           preCheck = ''
             ln -s $TMP/go/bin/trustedcoin .
@@ -152,18 +159,15 @@
           # --- Setup LNbits --- #
           if [ ! -d "${paths.lnbitsDir}" ]; then
             echo "Cloning and setting up LNbits..."
-            ${pkgs.git}/bin/git clone https://github.com/lnbits/lnbits.git "${paths.lnbitsDir}"
-            
+            ${pkgs.git}/bin/git clone --depth 1 --branch ${LNBITS_VERSION} https://github.com/lnbits/lnbits.git "${paths.lnbitsDir}"
+
             mkdir -p "${paths.lnbitsDir}/data"
-            
+
             [[ -f "${paths.homeDir}/config/lnbits.env" ]] && cp "${paths.homeDir}/config/lnbits.env" "${paths.lnbitsDir}/.env"
-            
+
             pushd "${paths.lnbitsDir}"
-            echo "Creating Python virtual environment..."
-            ${pkgs.python312}/bin/python3 -m venv .venv
-            source .venv/bin/activate
-            ${pkgs.poetry}/bin/poetry install --only main
-            deactivate
+            echo "Installing LNbits dependencies..."
+            UV_PYTHON_DOWNLOADS=never ${pkgs.uv}/bin/uv sync --frozen --no-dev --python ${pkgs.python312}/bin/python3
             popd
             echo -e "\e[32mSUCCESS: LNbits installed\e[0m"
           fi
@@ -195,7 +199,8 @@
           done
 
           cd "$LNBITS_DIR"
-          .venv/bin/python -m uvicorn lnbits.__main__:app --host 127.0.0.1 --port 5000
+          # exec: uvicorn replaces this shell, so supervisor signals and waits for it directly
+          exec .venv/bin/python -m uvicorn lnbits.__main__:app --host 127.0.0.1 --port 5000
         '';
 
 
@@ -214,6 +219,9 @@
               rm -f "${paths.supervisorDir}/supervisord.pid"
             fi
           fi
+
+          # Regenerate so the config always points at the current store paths
+          ${generateSupervisordConfig}/bin/generate-supervisord-config
           
           echo "Starting Lightning Node services with supervisord..."
           cd "${paths.supervisorDir}"
@@ -235,37 +243,13 @@
         stopServices = pkgs.writeShellScriptBin "lightning-stop" ''
           set -euo pipefail
 
-          SUPERVISORCTL="${pkgs.python3Packages.supervisor}/bin/supervisorctl"
-
-          if [ ! -f "${paths.supervisorDir}/supervisord.pid" ]; then
-            echo "Supervisord is not running"
-          else
-            echo "Stopping all services..."
-            cd "${paths.supervisorDir}"
-
-            $SUPERVISORCTL -c "${paths.supervisorDir}/supervisord.conf" stop all || true
-            sleep 3
-            $SUPERVISORCTL -c "${paths.supervisorDir}/supervisord.conf" shutdown || true
-          fi
-
-          echo "Cleaning up any remaining processes..."
-
-          # --- Kill LNbits (even inside virtualenv) ---
-          pkill -f "lnbits.__main__" 2>/dev/null || true
-          pkill -f "python.*lnbits" 2>/dev/null || true
-          pkill -f "${paths.lnbitsDir}/.venv/bin/python" 2>/dev/null || true
-
-          # --- Kill Lightning Node + Plugins ---
-          pkill -f "lightningd.*${NETWORK}" 2>/dev/null || true
-          pkill -f "trustedcoin" 2>/dev/null || true
-
-          sleep 2
-          REMAINING=$(pgrep -a -f "lnbits\|lightningd\|trustedcoin" || true)
-          if [ -z "$REMAINING" ]; then
+          # shutdown stops every program (stopasgroup/killasgroup reap children) and exits supervisord
+          if ${pkgs.python3Packages.supervisor}/bin/supervisorctl -c "${paths.supervisorDir}/supervisord.conf" shutdown; then
+            # shutdown is async: supervisord removes its pidfile once every program has exited
+            while [ -f "${paths.supervisorDir}/supervisord.pid" ]; do sleep 0.5; done
             echo -e "\e[32mSUCCESS: All services stopped\e[0m"
           else
-            echo "⚠ Some processes are still running:"
-            echo "$REMAINING"
+            echo "Supervisord is not running"
           fi
         '';
 
@@ -297,13 +281,13 @@
           echo "View a specific log with: tail -f <log-file>"
           echo ""
           
-          if [ "$1" = "lightningd" ]; then
+          if [ "''${1:-}" = "lightningd" ]; then
             tail -f "${paths.logDir}/lightningd.log"
-          elif [ "$1" = "lnbits" ]; then
+          elif [ "''${1:-}" = "lnbits" ]; then
             tail -f "${paths.logDir}/lnbits.log"
-          elif [ "$1" = "caddy" ]; then
+          elif [ "''${1:-}" = "caddy" ]; then
             tail -f "${paths.logDir}/caddy.log"
-          elif [ "$1" = "supervisor" ]; then
+          elif [ "''${1:-}" = "supervisor" ]; then
             tail -f "${paths.supervisorDir}/supervisord.log"
           else
             echo "Usage: lightning-logs [lightningd|lnbits|caddy|supervisor]"
@@ -314,7 +298,7 @@
         restartService = pkgs.writeShellScriptBin "lightning-restart" ''
           set -euo pipefail
         
-          if [ -z "$1" ]; then
+          if [ -z "''${1:-}" ]; then
             echo "Usage: lightning-restart [lightningd|lnbits|caddy|all]"
             exit 1
           fi
@@ -353,7 +337,7 @@
             python312Packages.pip
             python312Packages.virtualenv
             python3Packages.supervisor
-            poetry
+            uv
             
             # --- Build dependencies --- #
             secp256k1
