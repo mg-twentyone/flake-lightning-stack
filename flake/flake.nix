@@ -2,7 +2,7 @@
   description = "Bitcoin Lightning Node stack on Signet (Trustedcoin + Core lightning + LNBits)";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -14,7 +14,14 @@
         # --- Define paths --- #
         BASE_DIR="$HOME/.lightning-node";
         NETWORK="signet";
-        LNBITS_VERSION="v1.7.1";
+
+        # --- LNbits source, pinned and hash-verified by Nix --- #
+        lnbitsSrc = pkgs.fetchFromGitHub {
+          owner = "lnbits";
+          repo = "lnbits";
+          rev = "v1.7.1";
+          hash = "sha256-Hj4f7xCz42FnkQrO/LPsfEtBbf7j0fwUpdH9HN8ga3I=";
+        };
 
         paths = {
           flakeDir=toString self;
@@ -27,32 +34,14 @@
           trustedcoinDir="${BASE_DIR}/.lightning/${NETWORK}/plugins/trustedcoin";
         };
 
-        # --- Build trustedcoin Go binary --- #
-        trustedcoin = pkgs.buildGoModule rec {
-          pname = "trustedcoin";
-          version = "0.8.6";
-
-          src = pkgs.fetchFromGitHub {
-            owner = "nbd-wtf";
-            repo = pname;
-            rev = "v${version}";
-            hash = "sha256-b+Icq/9qMF+Zvh7RuG9RxU8/U07Tl8ymZvNKWsZzatw=";
-          };
-
-          vendorHash = "sha256-fW+EoNPC0mH8C06Q6GXNwFdzE7oQT+qd+B7hGGml+hc=";
-
-          subPackages = [ "." ];
-
-          # Upstream treats any HTTP error body (e.g. 429 rate limit) as a raw block, crashing lightningd.
-          postPatch = ''
+        # --- trustedcoin from nixpkgs --- #
+        # Upstream treats any HTTP error body (e.g. 429 rate limit) as a raw block, crashing lightningd.
+        trustedcoin = pkgs.trustedcoin.overrideAttrs (old: {
+          postPatch = (old.postPatch or "") + ''
             substituteInPlace getblock.go \
               --replace-fail 'block, _ = io.ReadAll(w.Body)' 'if w.StatusCode != 200 { continue }; block, _ = io.ReadAll(w.Body)'
           '';
-
-          preCheck = ''
-            ln -s $TMP/go/bin/trustedcoin .
-          '';
-        };
+        });
 
         # --- Create supervisord config --- #
         generateSupervisordConfig = pkgs.writeShellScriptBin "generate-supervisord-config" ''
@@ -158,8 +147,8 @@
           
           # --- Setup LNbits --- #
           if [ ! -d "${paths.lnbitsDir}" ]; then
-            echo "Cloning and setting up LNbits..."
-            ${pkgs.git}/bin/git clone --depth 1 --branch ${LNBITS_VERSION} https://github.com/lnbits/lnbits.git "${paths.lnbitsDir}"
+            echo "Installing LNbits..."
+            cp -r --no-preserve=mode ${lnbitsSrc} "${paths.lnbitsDir}"
 
             mkdir -p "${paths.lnbitsDir}/data"
 
@@ -167,7 +156,7 @@
 
             pushd "${paths.lnbitsDir}"
             echo "Installing LNbits dependencies..."
-            UV_PYTHON_DOWNLOADS=never ${pkgs.uv}/bin/uv sync --frozen --no-dev --python ${pkgs.python312}/bin/python3
+            UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy ${pkgs.uv}/bin/uv sync --frozen --no-dev --python ${pkgs.python312}/bin/python3
             popd
             echo -e "\e[32mSUCCESS: LNbits installed\e[0m"
           fi
