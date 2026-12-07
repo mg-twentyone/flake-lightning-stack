@@ -1,0 +1,6 @@
+# Nix build output symlinks (nix build)
+result
+result-*
+
+# direnv (use flake)
+.direnv/
